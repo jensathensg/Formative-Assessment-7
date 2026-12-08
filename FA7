@@ -1,0 +1,307 @@
+---
+title: "Formative Assessment 7"
+author: "Jens Athens Gumawid"
+output:
+  html_document: null
+  pdf_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# Dataset Preparation and Initial Model Specification
+
+## Installing and Loading Packages
+
+```{r packages}
+packages <- c("readxl", "ggplot2", "knitr")
+
+for (package in packages) {
+  if (!requireNamespace(package, quietly = TRUE)) {
+    install.packages(package)
+  }
+}
+
+library(readxl)
+library(ggplot2)
+library(knitr)
+```
+
+## Reading Dataset
+
+The dataset was obtained from the UCI Machine Learning Repository. I downloaded the Excel file and imported it into R for the analysis.
+
+```{r load-data}
+zip_url <- "https://archive.ics.uci.edu/static/public/165/concrete+compressive+strength.zip"
+temp_zip <- tempfile(fileext = ".zip")
+temp_dir <- tempdir()
+
+download.file(zip_url, temp_zip, mode = "wb", method = "libcurl", quiet = TRUE)
+unzip(temp_zip, files = "Concrete_Data.xls", exdir = temp_dir, overwrite = TRUE)
+
+concrete <- read_excel(file.path(temp_dir, "Concrete_Data.xls"))
+
+names(concrete) <- c(
+  "Cement",
+  "Blast_Furnace_Slag",
+  "Fly_Ash",
+  "Water",
+  "Superplasticizer",
+  "Coarse_Aggregate",
+  "Fine_Aggregate",
+  "Age",
+  "Concrete_Strength"
+)
+
+dim(concrete)
+str(concrete)
+summary(concrete)
+colSums(is.na(concrete))
+
+set.seed(1205)
+n_total <- nrow(concrete)
+train_idx <- sample(seq_len(n_total), size = floor(0.5 * n_total))
+
+train_data <- concrete[train_idx, ]
+valid_data <- concrete[-train_idx, ]
+```
+
+From the initial result above, the dataset contains 1,030 observations and 9 variables, with 0 missing values.
+
+Response Variable ($Y$):
+
+- `Concrete_Strength`
+
+Explanatory Variables:
+
+- `Cement`
+- `Blast_Furnace_Slag`
+- `Fly_Ash`
+- `Water`
+- `Superplasticizer`
+- `Coarse_Aggregate`
+- `Fine_Aggregate`
+- `Age` (days)
+
+```{r full-model}
+full_model <- lm(
+  Concrete_Strength ~ Cement + Blast_Furnace_Slag + Fly_Ash + Water +
+    Superplasticizer + Coarse_Aggregate + Fine_Aggregate + Age,
+  data = concrete
+)
+
+full_summary <- summary(full_model)
+
+coef_table <- as.data.frame(full_summary$coefficients)
+coef_table$Term <- rownames(coef_table)
+coef_table <- coef_table[, c("Term", "Estimate", "Std. Error", "t value", "Pr(>|t|)")]
+rownames(coef_table) <- NULL
+
+kable(coef_table, digits = 4, caption = "Initial Full Model Regression Coefficients and Standard Errors")
+
+fit_stats <- data.frame(
+  R_Squared = full_summary$r.squared,
+  Adjusted_R_Squared = full_summary$adj.r.squared,
+  Residual_SE = full_summary$sigma,
+  F_Statistic = full_summary$fstatistic[1]
+)
+
+kable(fit_stats, digits = 4, caption = "Initial Full Model Goodness-of-Fit Statistics")
+```
+
+Based on the regression output, about 61.55% of the changes in concrete strength are explained by the model. The variables including Cement, Blast Furnace Slag, Fly Ash, Superplasticizer, and Age are related to higher concrete strength, with p-values below 0.001. On the other hand, Water has a negative coefficient, which suggests that higher water content is associated with lower concrete strength. Coarse Aggregate and Fine Aggregate do not show a strong relationship with concrete in this model since their p-values are high.
+
+```{r train-valid-split}
+set.seed(1205)
+n_total <- nrow(concrete)
+train_idx <- sample(seq_len(n_total), size = floor(0.7 * n_total))
+
+train_data <- concrete[train_idx, ]
+valid_data <- concrete[-train_idx, ]
+```
+
+```{r model-selection}
+predictors <- names(train_data)[1:8]
+n <- nrow(train_data)
+full_train_mod <- lm(Concrete_Strength ~ ., data = train_data)
+sigma2_full <- summary(full_train_mod)$sigma^2
+
+grid <- expand.grid(rep(list(c(FALSE, TRUE)), 8))
+
+fitted_models <- list()
+all_models_df <- data.frame()
+
+for (i in seq_len(nrow(grid))) {
+  vars <- predictors[as.logical(grid[i, ])]
+  form <- if (length(vars) == 0) {
+    "Concrete_Strength ~ 1"
+  } else {
+    paste("Concrete_Strength ~", paste(vars, collapse = " + "))
+  }
+
+  mod <- lm(as.formula(form), data = train_data)
+  fitted_models[[i]] <- mod
+
+  p <- length(coef(mod))
+  k <- p
+  rss <- sum(residuals(mod)^2)
+
+  all_models_df <- rbind(all_models_df, data.frame(
+    Model_ID       = i,
+    Num_Predictors = length(vars),
+    Predictors     = if (length(vars) == 0) "Intercept Only" else paste(vars, collapse = ", "),
+    Adj_R2         = summary(mod)$adj.r.squared,
+    Mallows_Cp     = (rss / sigma2_full) - (n - 2 * p),
+    AIC            = AIC(mod),
+    AICc           = AIC(mod) + (2 * k * (k + 1)) / (n - k - 1),
+    BIC            = BIC(mod),
+    stringsAsFactors = FALSE
+  ))
+}
+
+best_idx <- c(
+  which.max(all_models_df$Adj_R2),
+  which.min(all_models_df$Mallows_Cp),
+  which.min(all_models_df$AIC),
+  which.min(all_models_df$AICc),
+  which.min(all_models_df$BIC)
+)
+
+comparison_table <- data.frame(
+  Criterion       = c("Adjusted R-squared", "Mallows' Cp", "AIC", "AICc", "BIC"),
+  Direction       = c("Maximize", "Minimize", "Minimize", "Minimize", "Minimize"),
+  Optimal_Value   = round(c(max(all_models_df$Adj_R2), min(all_models_df$Mallows_Cp),
+                            min(all_models_df$AIC), min(all_models_df$AICc), min(all_models_df$BIC)), 3),
+  Model_Size      = all_models_df$Num_Predictors[best_idx],
+  Preferred_Model = all_models_df$Predictors[best_idx]
+)
+
+kable(comparison_table, caption = "Comparison of Model Selection Criteria")
+```
+
+Each selection criterion helps to determine which variables should be included in the regression model.
+
+1. Adjusted $R^2$: This helps avoid adding variables that are useless to improve the model.
+2. Mallows' $C_p$: To check if the model has a balance between its accuracy and the number of variables.
+3. AIC: This considers how many variables are used and compares how well the model fits the data.
+4. AICc: This considers the sample size.
+5. BIC: This prefers simpler models.
+
+Based on the results, the criteria do not always select the same model because of their extra parameter penalties.
+
+Why avoid selecting a model using $R^2$ or p-values alone?  
+Using $R^2$ alone can be misleading since its value increases or stays the same when more variables are added, even if some of those variables are useless. On the other hand, p-values can also be misleading because some variables are related to each other.
+
+# Cross-Validation and Predictive Model Comparison
+
+```{r bic-comparison}
+bic_sorted <- all_models_df[order(all_models_df$BIC), ]
+bic_sorted$Rank <- seq_len(nrow(bic_sorted))
+bic_sorted$Delta_BIC <- bic_sorted$BIC - min(bic_sorted$BIC)
+
+best_by_size <- do.call(rbind, lapply(0:8, function(sz) {
+  subset_sz <- bic_sorted[bic_sorted$Num_Predictors == sz, ]
+  subset_sz[which.min(subset_sz$BIC), c("Num_Predictors", "BIC", "Delta_BIC", "Predictors")]
+}))
+
+kable(best_by_size, digits = 2, row.names = FALSE,
+      caption = "Best-Performing Candidate Model for Each Model Size (0 to 8 Predictors)")
+
+competing_bic <- bic_sorted[bic_sorted$Delta_BIC <= 2,
+                            c("Rank", "Num_Predictors", "BIC", "Delta_BIC", "Predictors")]
+
+kable(competing_bic, digits = 2, row.names = FALSE,
+      caption = "Leading Candidate Models Within Delta BIC <= 2")
+
+ggplot(best_by_size, aes(x = Num_Predictors, y = BIC)) +
+  geom_line(color = "#2b8cbe", linewidth = 1) +
+  geom_point(color = "#08589e", size = 3) +
+  scale_x_continuous(breaks = 0:8) +
+  labs(
+    title = "Minimum BIC Across Model Sizes (Training Subsample)",
+    subtitle = "Comparison across all 2^8 = 256 possible predictor combinations",
+    x = "Number of Explanatory Variables",
+    y = "Bayesian Information Criterion (BIC)"
+  ) +
+  theme_minimal()
+```
+
+The BIC decreases as predictors are added up to 5 or 6 variables, but increases when more variables are included. This suggests that adding too many predictors does not significantly improve the model. Across these models, Cement, Blast Furnace Slag, Fly Ash, Water, Superplasticizer, and Age consistently appear as important predictors of concrete strength, while Coarse and Fine Aggregate are less consistent.
+
+# Sample-Splitting Model Validation and Overall Conclusion
+
+```{r cross-validation}
+full_id <- bic_sorted$Model_ID[bic_sorted$Num_Predictors == 8]
+leading_ids <- unique(c(bic_sorted$Model_ID[bic_sorted$Delta_BIC <= 2], full_id))
+
+n <- nrow(train_data)
+set.seed(1205)
+folds <- sample(rep(1:10, length.out = n))
+
+cv_table <- data.frame()
+
+for (id in leading_ids) {
+  mod <- fitted_models[[id]]
+  p <- length(coef(mod))
+  e <- residuals(mod)
+  h <- hatvalues(mod)
+  
+  # PRESS / n (exact LOOCV) and GCV
+  press_n <- mean((e / (1 - h))^2)
+  gcv <- mean(e^2) / (1 - p / n)^2
+  
+  # 10-Fold CV MSE
+  fold_mse <- sapply(1:10, function(k) {
+    fit_k <- lm(formula(mod), data = train_data[folds != k, ])
+    pred_k <- predict(fit_k, newdata = train_data[folds == k, ])
+    mean((train_data$Concrete_Strength[folds == k] - pred_k)^2)
+  })
+  
+  cv_table <- rbind(cv_table, data.frame(
+    Num_Predictors = p - 1,
+    Predictors     = paste(names(coef(mod))[-1], collapse = ", "),
+    BIC            = round(BIC(mod), 2),
+    PRESS_n_LOOCV  = round(press_n, 3),
+    GCV            = round(gcv, 3),
+    CV_10Fold_MSE  = round(mean(fold_mse), 3),
+    CV_10Fold_RMSE = round(sqrt(mean(fold_mse)), 3)
+  ))
+}
+
+kable(cv_table, row.names = FALSE, caption = "Cross-Validation Results (Training Data)")
+```
+
+The results show that the model with the lowest BIC does not necessarily have the lowest CV error since they evaluate different properties. BIC favors simpler models, while cross-validation focuses on prediction accuracy. Therefore, a model with additional predictors may perform slightly better when predicting new observations.
+
+```{r validation}
+best_bic_mod <- fitted_models[[bic_sorted$Model_ID[1]]]
+locked_formula <- formula(best_bic_mod)
+valid_model <- lm(locked_formula, data = valid_data)
+s_val <- summary(valid_model)
+
+valid_table <- cbind(
+  Estimate   = s_val$coefficients[, "Estimate"],
+  Std_Error  = s_val$coefficients[, "Std. Error"],
+  CI_95_Low  = confint(valid_model)[, 1],
+  CI_95_High = confint(valid_model)[, 2],
+  t_value    = s_val$coefficients[, "t value"],
+  p_value    = s_val$coefficients[, "Pr(>|t|)"]
+)
+kable(round(valid_table, 4), caption = "Validation Model Coefficients and Tests")
+
+f_stat <- s_val$fstatistic
+valid_rmse <- sqrt(mean((valid_data$Concrete_Strength - predict(valid_model, valid_data))^2))
+
+valid_fit <- data.frame(
+  R2         = round(s_val$r.squared, 4),
+  Adj_R2     = round(s_val$adj.r.squared, 4),
+  Sigma      = round(s_val$sigma, 4),
+  F_stat     = round(f_stat["value"], 4),
+  df         = paste0(f_stat["numdf"], ", ", f_stat["dendf"]),
+  Val_RMSE   = round(valid_rmse, 4)
+)
+kable(valid_fit, caption = "Validation Model Fit and RMSE")
+```
+
+The validation results show that all six predictors remain statistically significant ($p < 0.001$). The confidence intervals do not include zero, and the significant F-test and validation $R^2$ indicate that the model performs well on unseen data.
